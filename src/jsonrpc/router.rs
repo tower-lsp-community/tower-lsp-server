@@ -37,6 +37,10 @@ impl<S: Send + Sync + 'static, E> Router<S, E> {
         self.server.as_ref()
     }
 
+    pub(crate) fn remove_method(&mut self, name: &str) -> bool {
+        self.methods.remove(name).is_some()
+    }
+
     /// Registers a new RPC method which constructs a response with the given `callback`.
     ///
     /// The `layer` argument can be used to inject middleware into the method handler, if desired.

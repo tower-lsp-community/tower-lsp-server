@@ -36,6 +36,26 @@ impl Display for ExitedError {
     }
 }
 
+/// Error returned by [`LspServiceBuilder::override_method`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MethodOverrideError {
+    /// The builder has no handler for this method.
+    NotRegistered(&'static str),
+    /// The method is reserved for the LSP lifecycle or request cancellation.
+    Reserved(&'static str),
+}
+
+impl std::error::Error for MethodOverrideError {}
+
+impl Display for MethodOverrideError {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Self::NotRegistered(name) => write!(f, "method `{name}` is not registered"),
+            Self::Reserved(name) => write!(f, "cannot override reserved method `{name}`"),
+        }
+    }
+}
+
 /// Service abstraction for the Language Server Protocol.
 ///
 /// This service takes an incoming JSON-RPC message as input and produces an outgoing message as
@@ -173,22 +193,23 @@ pub struct LspServiceBuilder<S> {
 impl<S: LanguageServer> LspServiceBuilder<S> {
     /// Defines a custom JSON-RPC request or notification with the given method `name` and handler.
     ///
+    /// If a handler is already registered for `name`, it stays in place.
+    /// Use [`Self::override_method`] to replace it.
+    ///
     /// # Handler varieties
     ///
     /// Fundamentally, any inherent `async fn(&self)` method defined directly on the language
     /// server backend could be considered a valid method handler.
     ///
-    /// Handlers may optionally include a single `params` argument. This argument may be of any
-    /// type that implements [`Serialize`](serde::Serialize).
+    /// Handlers may include a single `params` argument whose type implements
+    /// [`serde::de::DeserializeOwned`] and [`Send`].
     ///
     /// Handlers which return `()` are treated as **notifications**, while those which return
     /// [`jsonrpc::Result<T>`](crate::jsonrpc::Result) are treated as **requests**.
     ///
-    /// Similar to the `params` argument, the `T` in the `Result<T>` return values may be of any
-    /// type which implements [`DeserializeOwned`](serde::de::DeserializeOwned). Additionally, this
-    /// type _must_ be convertible into a [`serde_json::Value`] using [`serde_json::to_value`]. If
-    /// this latter constraint is not met, the client will receive a JSON-RPC error response with
-    /// code `-32603` (Internal Error) instead of the expected response.
+    /// The `T` in `Result<T>` must implement [`serde::Serialize`]
+    /// and [`Send`]. If [`serde_json::to_value`] fails to serialize the result,
+    /// the client receives JSON-RPC error `-32603` (Internal Error).
     ///
     /// # Examples
     ///
@@ -249,6 +270,77 @@ impl<S: LanguageServer> LspServiceBuilder<S> {
         self
     }
 
+    /// Replaces the handler for a registered request or notification.
+    ///
+    /// Use this to extend a standard LSP method while keeping the other
+    /// handlers registered by [`LspService::build`]. Initialization checks
+    /// and request cancellation still apply.
+    ///
+    /// As with [`Self::custom_method`], the handler's signature determines
+    /// whether it handles a request or a notification. The caller must
+    /// ensure the signature matches what the client sends and expects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MethodOverrideError`] if `name` is unregistered or reserved.
+    /// The reserved methods are `initialize`, `initialized`, `shutdown`,
+    /// `exit`, and `$/cancelRequest`.
+    ///
+    /// # Examples
+    ///
+    /// A client extension may expect additional fields in hover responses.
+    ///
+    /// ```rust
+    /// use serde_json::{json, Value};
+    /// use tower_lsp_server::gen_lsp_types::HoverParams;
+    /// use tower_lsp_server::jsonrpc::Result;
+    /// use tower_lsp_server::LspService;
+    /// # use tower_lsp_server::gen_lsp_types::*;
+    /// # struct Backend;
+    /// # impl tower_lsp_server::LanguageServer for Backend {
+    /// #     async fn initialize(
+    /// #         &self, _: InitializeParams,
+    /// #     ) -> Result<InitializeResult> {
+    /// #         Ok(InitializeResult::default())
+    /// #     }
+    /// #     async fn shutdown(&self) -> Result<()> { Ok(()) }
+    /// # }
+    ///
+    /// impl Backend {
+    ///     async fn extended_hover(&self, _: HoverParams) -> Result<Value> {
+    ///         Ok(json!({"contents": "Example", "actions": []}))
+    ///     }
+    /// }
+    ///
+    /// let (service, socket) = LspService::build(|_| Backend)
+    ///     .override_method("textDocument/hover", Backend::extended_hover)
+    ///     .expect("hover is registered by default")
+    ///     .finish();
+    /// ```
+    pub fn override_method<P, R, F>(
+        mut self,
+        name: &'static str,
+        callback: F,
+    ) -> Result<Self, MethodOverrideError>
+    where
+        P: FromParams,
+        R: IntoResponse,
+        F: for<'a> Method<&'a S, P, R> + Clone + Send + Sync + 'static,
+    {
+        if matches!(
+            name,
+            "initialize" | "initialized" | "shutdown" | "exit" | "$/cancelRequest"
+        ) {
+            return Err(MethodOverrideError::Reserved(name));
+        }
+
+        if !self.inner.remove_method(name) {
+            return Err(MethodOverrideError::NotRegistered(name));
+        }
+
+        Ok(self.custom_method(name, callback))
+    }
+
     /// Constructs the `LspService` and returns it, along with a channel for server-to-client
     /// communication.
     #[must_use]
@@ -274,12 +366,12 @@ impl<S: Debug> Debug for LspServiceBuilder<S> {
 
 #[cfg(test)]
 mod tests {
-    use gen_lsp_types::{CodeAction, InitializeParams, InitializeResult};
+    use gen_lsp_types::{CodeAction, HoverParams, InitializeParams, InitializeResult};
     use serde_json::json;
     use tower::ServiceExt;
 
     use super::*;
-    use crate::jsonrpc::Result;
+    use crate::jsonrpc::{Result, not_initialized_error};
 
     #[derive(Debug)]
     struct Mock;
@@ -292,15 +384,19 @@ mod tests {
         async fn shutdown(&self) -> Result<()> {
             Ok(())
         }
-
-        // This handler should never resolve...
-        async fn code_action_resolve(&self, _: CodeAction) -> Result<CodeAction> {
-            future::pending().await
-        }
     }
 
     #[expect(clippy::unused_async)]
     impl Mock {
+        // This handler should never resolve...
+        async fn pending_code_action(&self, _: CodeAction) -> Result<CodeAction> {
+            future::pending().await
+        }
+
+        async fn extended_hover(&self, _: HoverParams) -> Result<LspAny> {
+            Ok(json!({"contents": "Example", "actions": []}))
+        }
+
         async fn custom_request(&self, params: i32) -> Result<i32> {
             Ok(params)
         }
@@ -403,10 +499,22 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cancels_pending_requests() {
-        let (mut service, _) = LspService::build_with_lifecycle_methods(|_| Mock)
-            .custom_method("codeAction/resolve", Mock::code_action_resolve)
+        let (service, _) = LspService::build_with_lifecycle_methods(|_| Mock)
+            .custom_method("codeAction/resolve", Mock::pending_code_action)
             .finish();
+        assert_cancels_pending_request(service).await;
+    }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancels_overridden_requests() {
+        let (service, _) = LspService::build(|_| Mock)
+            .override_method("codeAction/resolve", Mock::pending_code_action)
+            .unwrap()
+            .finish();
+        assert_cancels_pending_request(service).await;
+    }
+
+    async fn assert_cancels_pending_request(mut service: LspService<Mock>) {
         let initialize = initialize_request(1);
         let response = service.ready().await.unwrap().call(initialize).await;
         let ok = Response::from_ok(1.into(), json!({"capabilities":{}}));
@@ -423,7 +531,12 @@ mod tests {
 
         let pending_fut = service.ready().await.unwrap().call(pending_request);
         let cancel_fut = service.ready().await.unwrap().call(cancel_request);
-        let (pending_response, cancel_response) = futures_util::join!(pending_fut, cancel_fut);
+        let (pending_response, cancel_response) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            future::join(pending_fut, cancel_fut),
+        )
+        .await
+        .expect("pending request was not cancelled");
 
         let canceled = Response::from_error(1.into(), Error::request_cancelled());
         assert_eq!(pending_response, Ok(Some(canceled)));
@@ -445,6 +558,65 @@ mod tests {
         let response = service.ready().await.unwrap().call(custom).await;
         let ok = Response::from_ok(1.into(), json!(123i32));
         assert_eq!(response, Ok(Some(ok)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn overrides_default_handler() {
+        let (mut service, _) = LspService::build(|_| Mock)
+            .override_method("textDocument/hover", Mock::extended_hover)
+            .unwrap()
+            // A later registration must leave the override in place.
+            .custom_method("textDocument/hover", Mock::hover)
+            .finish();
+
+        let hover = Request::build("textDocument/hover")
+            .params(json!({
+                "textDocument": {"uri": "file:///test.rs"},
+                "position": {"line": 0, "character": 0}
+            }))
+            .id(2)
+            .finish();
+
+        let response = service.ready().await.unwrap().call(hover.clone()).await;
+        let err = Response::from_error(2.into(), not_initialized_error());
+        assert_eq!(response, Ok(Some(err)));
+
+        service
+            .ready()
+            .await
+            .unwrap()
+            .call(initialize_request(1))
+            .await
+            .unwrap();
+
+        let response = service.ready().await.unwrap().call(hover).await;
+        let ok = Response::from_ok(2.into(), json!({"contents": "Example", "actions": []}));
+        assert_eq!(response, Ok(Some(ok)));
+    }
+
+    #[test]
+    fn rejects_overrides_of_reserved_methods() {
+        for name in [
+            "initialize",
+            "initialized",
+            "shutdown",
+            "exit",
+            "$/cancelRequest",
+        ] {
+            let err = LspService::build(|_| Mock)
+                .override_method(name, Mock::custom_request)
+                .unwrap_err();
+            assert_eq!(err, MethodOverrideError::Reserved(name));
+        }
+    }
+
+    #[test]
+    fn rejects_overrides_of_unregistered_methods() {
+        let name = "textDocument/hover";
+        let err = LspService::build_with_lifecycle_methods(|_| Mock)
+            .override_method(name, Mock::extended_hover)
+            .unwrap_err();
+        assert_eq!(err, MethodOverrideError::NotRegistered(name));
     }
 
     #[tokio::test(flavor = "current_thread")]

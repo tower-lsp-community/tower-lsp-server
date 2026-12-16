@@ -85,7 +85,9 @@ pub use self::server::LanguageServer;
 pub use self::service::progress::{
     Bounded, Cancellable, NotCancellable, OngoingProgress, Progress, Unbounded,
 };
-pub use self::service::{Client, ClientSocket, ExitedError, LspService, LspServiceBuilder};
+pub use self::service::{
+    Client, ClientSocket, ExitedError, LspService, LspServiceBuilder, MethodOverrideError,
+};
 pub use self::transport::{Loopback, Server};
 
 pub mod jsonrpc;
