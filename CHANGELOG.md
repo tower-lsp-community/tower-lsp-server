@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 [Unreleased]: https://github.com/tower-lsp-community/tower-lsp-server/compare/v0.24.0-rc.1...HEAD
 
+### Added
+
+- Add `LspServiceBuilder::override_method` to replace a registered handler
+  while keeping the other default LSP methods.
+
 ## [0.24.0-rc.1] - 2026-09-11
 
 [0.24.0-rc.1]: https://github.com/tower-lsp-community/tower-lsp-server/compare/v0.23.0...v0.24.0-rc.1
